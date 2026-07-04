@@ -78,7 +78,6 @@ class DatasisApp(ctk.CTk):
         self.transfer_codes_var = tk.StringVar()
         self.completed_count_var = tk.StringVar()
         self.file_scope_var = tk.StringVar(value="exclude_existing_merged")
-        self.include_source_columns_var = tk.BooleanVar(value=False)
         self.merge_before_check_var = tk.BooleanVar(value=True)
         self.summary_var = tk.StringVar(value=t(r"\u5c1a\u672a\u57f7\u884c\u6aa2\u67e5"))
         self.status_var = tk.StringVar(value=t(r"\u8acb\u5148\u9078\u64c7\u8cc7\u6599\u593e"))
@@ -197,8 +196,6 @@ class DatasisApp(ctk.CTk):
         row += 1
 
         ctk.CTkCheckBox(parent, text=t(r"\u57fa\u672c\u6aa2\u67e5\u901a\u904e\u5f8c\u5408\u4f75\u4e26\u5132\u5b58"), variable=self.merge_before_check_var).grid(row=row, column=0, sticky="w", pady=(6, 4))
-        row += 1
-        ctk.CTkCheckBox(parent, text=t(r"\u5408\u4f75\u6a94\u52a0\u5165\u4f86\u6e90\u6b04\u4f4d") + " (_source_file, _source_row_number)", variable=self.include_source_columns_var).grid(row=row, column=0, sticky="w", pady=(0, 12))
         row += 1
 
         self._section_label(parent, t(r"\u57f7\u884c"), row)
@@ -364,7 +361,7 @@ class DatasisApp(ctk.CTk):
                     delete_ids_text=self.delete_ids_text.get("1.0", tk.END),
                     update_ids_text=self.update_ids_text.get("1.0", tk.END),
                     merge_before_check=self.merge_before_check_var.get(),
-                    include_source_columns=self.include_source_columns_var.get(),
+                    include_source_columns=False,
                     file_scope=self.file_scope_var.get(),
                 )
                 self.processed_folder = processed_folder
@@ -398,7 +395,7 @@ class DatasisApp(ctk.CTk):
                     self.warnings = preprocessing_warnings + basic_warnings
                 else:
                     self._set_progress(t(r"\u6b65\u9a5f 3/5\uff1a\u5408\u4f75\u6a94\u6848..."))
-                    merged_folder = merge_prepared_folder(processed_folder, include_source_columns=self.include_source_columns_var.get())
+                    merged_folder = merge_prepared_folder(processed_folder, include_source_columns=False)
                     self.processed_folder = merged_folder
                     content_options = self._check_options()
                     content_options.file_scope = "all"
@@ -484,7 +481,7 @@ class DatasisApp(ctk.CTk):
         keywords = sorted({result.keyword for result in self.results if result.keyword})
         count = 0
         for keyword in keywords:
-            merged = merge_group(self.results, keyword, include_source_columns=self.include_source_columns_var.get())
+            merged = merge_group(self.results, keyword, include_source_columns=False)
             if merged.empty:
                 continue
             write_csv(merged, Path(output_dir) / f"merged_{keyword}.csv")
