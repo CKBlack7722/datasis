@@ -1084,9 +1084,6 @@ def prepare_processed_folder(
     file_scope: str = "all",
 ) -> tuple[Path, list[dict], list[str]]:
     source_folder = Path(folder)
-    run_dir = source_folder / "datasis_processed" / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6]}"
-    run_dir.mkdir(parents=True, exist_ok=True)
-
     delete_ids = parse_delete_ids(delete_ids_text)
     delete_set = set(delete_ids)
     id_replacements, replacement_errors = parse_id_replacements(update_ids_text)
@@ -1095,6 +1092,12 @@ def prepare_processed_folder(
     errors.extend(replacement_errors)
     warnings: list[str] = []
     updated_paths: list[Path] = []
+
+    if not delete_ids and not id_replacements:
+        return source_folder, errors, warnings
+
+    run_dir = source_folder / "datasis_processed" / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6]}"
+    run_dir.mkdir(parents=True, exist_ok=True)
 
     source_scope = "exclude_existing_merged" if merge_before_check else file_scope
     for file_path in discover_csv_files(source_folder, file_scope=source_scope):
