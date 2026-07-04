@@ -1,0 +1,397 @@
+version: 0.1
+source: Datasis留存項目紀錄表.docx
+
+check_then_merge:
+  enabled: true
+  check_unit: single_file
+  merge_after_check: true
+  group_by_filename_keyword: true
+  add_source_columns:
+    enabled_by_default: false
+    source_file: _source_file
+    source_row_number: _source_row_number
+  output_csv:
+    encoding: utf-8-sig
+    preserve_original_field_names: true
+    preserve_original_values: true
+  schema_policy:
+    same_columns_same_order: stack_directly_after_check
+    same_columns_different_order: align_by_column_name_and_warn
+    missing_or_extra_columns: union_columns_fill_missing_with_blank_and_warn
+  validation_policy:
+    pattern_fields_scope: existing_fields_in_each_source_file
+    missing_column_is_schema_warning_not_row_error: true
+  supported_filename_aliases:
+    login_count: [問卷填答次數, 問卷登入次數]
+
+basic_checks:
+  pause_following_checks_on_error: true
+  user_inputs:
+    sample_count:
+      label: 全部樣本數(已刪除測試樣本)
+      required: true
+      type: non_negative_integer
+  checks:
+    - id: basic_row_count
+      description: 樣本級檔案在同一檔名關鍵字合併後，資料筆數必須與全部樣本數相符；結果率、資料更新次數、訪次紀錄數量、轉出代碼樣本不套用此檢查
+      sample_level_keywords: [全部樣本, 問卷填答時長, 問卷登入次數, 問卷填答次數, 單題填答時長, 無反應選項次數, 清空問卷換人重問, 訪次紀錄更改, 訪次紀錄時間差]
+    - id: basic_utf8_bom
+      description: 所有 CSV 檔案格式必須為 UTF-8 with BOM
+    - id: basic_datetime_format
+      description: 日期時間變項若有資料，必須為正確完整的 14 碼西元年月日時分秒
+      examples: [endtime, wendtime, tendtime, vc_time1]
+      exclude_patterns: ["^time\\d+$"]
+    - id: basic_datetime_zero_time
+      description: 日期時間變項的時分秒不可有多筆呈現 000000
+
+missing_values:
+  trim_whitespace: true
+  values: [""]
+  zero_is_missing: false
+
+app_settings_needed:
+  has_transfer_codes:
+    description: 僅面訪計畫顯示；使用者選擇此專案是否有轉出代碼。
+    required_for: ["face"]
+  transfer_codes:
+    description: 僅面訪計畫顯示；多個代碼建議用半形逗號分隔，App 讀取時 trim 空白，用於 last 為轉出代碼時檢查 ptransfer。
+    required_for: ["face"]
+  first_question_field:
+    description: App 自動判斷；單題填答時長扣除核心變項後的第一個欄位。
+    required_for: []
+  question_fields:
+    description: App 自動判斷；單題填答時長扣除 Datasis 留存項目紀錄表列出的核心變項後，其餘欄位皆為問卷題目變項。
+    required_for: []
+  nonresponse_fields:
+    description: App 自動判斷；無反應選項次數扣除核心變項與 total/wtotal 後，其餘欄位視為待加總欄位，欄位值一定為數字。
+    required_for: []
+  completed_count:
+    description: 僅面訪計畫顯示；使用者輸入完成案數，用於結果率檔案中 I 的比對。
+    required_for: ["face"]
+
+common_fields:
+  face_core:
+    - id
+    - cno
+    - fno
+    - lno
+    - no
+    - areacode
+    - c_code
+    - t_code
+    - v_code
+    - last
+    - result
+    - pchar
+    - ptransfer
+    - prefusal
+    - pnoneligible
+    - disposition
+  web_core:
+    - id
+    - wlast
+    - wr
+
+rule_templates:
+  face_last_100:
+    - check: allowed_values_when
+      when: {field: last, equals_number: 100}
+      fields:
+        result: [1]
+        pchar: [1]
+        disposition: [1]
+        prefusal: [0]
+        pnoneligible: [0]
+  face_last_not_100:
+    - check: allowed_values_when
+      when: {field: last, not_equals_number: 100}
+      fields:
+        result: {range: [2, 4]}
+        pchar: {range: [2, 5]}
+        disposition: {range: [2, 8]}
+  face_transfer_required:
+    - check: required_when
+      when:
+        field: last
+        in_setting: transfer_codes
+      fields: [ptransfer]
+      enabled_when: {setting: has_transfer_codes, equals: true}
+  web_core_required:
+    - check: required_fields
+      fields: [id, wlast, wr]
+  face_common_status:
+    - include: face_last_100
+    - include: face_last_not_100
+    - include: face_transfer_required
+
+rules:
+  - survey_type: face
+    filename_contains: 問卷填答時長
+    rule_group: face_duration
+    checks:
+      - id: face_duration_001
+        check: required_fields
+        fields_from: face_core
+        except: [no, ptransfer]
+      - id: face_duration_002
+        check: all_required_when_field_present
+        trigger: break_num
+        fields: [endtime, que_long, break_que]
+      - id: face_duration_003
+        check: all_required_when_field_present
+        trigger: break_que
+        fields: [endtime, que_long]
+      - id: face_duration_004
+        check: required_when
+        when: {field_present: que_long}
+        fields: [endtime]
+      - id: face_duration_005
+        check: empty_following_fields_when_empty
+        trigger: endtime
+      - id: face_duration_006
+        check: required_when
+        when: {field: result, in: [1, 2]}
+        fields: [endtime, que_long]
+      - id: face_duration_007
+        check: empty_when
+        when: {field: result, equals_number: 3}
+        fields: [break_que, break_num]
+      - include: face_common_status
+
+  - survey_type: web
+    filename_contains: 問卷填答時長
+    rule_group: web_duration
+    checks:
+      - include: web_core_required
+      - id: web_duration_002
+        check: all_required_when_field_present
+        trigger: wbreak_num
+        fields: [wendtime, wque_long, wbreak_que]
+      - id: web_duration_003
+        check: all_required_when_field_present
+        trigger: wbreak_que
+        fields: [wendtime, wque_long]
+      - id: web_duration_004
+        check: required_when
+        when: {field_present: wque_long}
+        fields: [wendtime]
+      - id: web_duration_005
+        check: empty_following_fields_when_empty
+        trigger: wendtime
+      - id: web_duration_006
+        check: required_when
+        when: {field: wlast, in: [1, 2]}
+        fields: [wendtime, wque_long]
+      - id: web_duration_007
+        check: empty_when
+        when: {field: wlast, equals_number: 3}
+        fields: [wbreak_que, wbreak_num]
+
+  - survey_type: face
+    filename_contains: 全部樣本
+    rule_group: face_all
+    checks:
+      - id: face_all_001
+        check: required_fields
+        fields_from: face_core
+        except: [no, ptransfer]
+      - id: face_all_002
+        check: required_fields
+        fields: [que_freq, attempt]
+      - id: face_all_003
+        check: greater_than
+        field: attempt
+        value: 0
+      - include: face_common_status
+
+  - survey_type: web
+    filename_contains: 全部樣本
+    rule_group: web_all
+    checks:
+      - include: web_core_required
+      - id: web_all_002
+        check: required_pattern_fields
+        pattern: "^time\\d+$"
+      - id: web_all_003
+        check: required_fields
+        fields: [wque_freq, wattempt]
+      - id: web_all_004
+        check: all_required_when_field_present
+        trigger: whhmm
+        fields: [wstartdate, wshhmm, wenddate]
+      - id: web_all_005
+        check: all_required_when_field_present
+        trigger: wenddate
+        fields: [wstartdate, wshhmm]
+      - id: web_all_006
+        check: required_when
+        when: {field_present: wshhmm}
+        fields: [wstartdate]
+      - id: web_all_007
+        check: all_empty_when_field_empty
+        trigger: wstartdate
+        fields: [wstartdate, wshhmm, wenddate, whhmm]
+
+  - survey_type: face
+    filename_contains: 單題填答時長
+    rule_group: face_item_time
+    checks:
+      - id: face_item_time_001
+        check: required_fields
+        fields_from: face_core
+        except: [no, ptransfer]
+      - id: face_item_time_002
+        check: required_when
+        when: {field: result, in: [1, 2]}
+        fields: [endtime]
+      - id: face_item_time_003
+        check: required_setting_field_when
+        when: {field: result, in: [1, 2]}
+        setting: first_question_field
+      - id: face_item_time_004
+        check: empty_setting_fields_when
+        when: {field: result, equals_number: 3}
+        setting: question_fields
+      - include: face_common_status
+
+  - survey_type: web
+    filename_contains: 單題填答時長
+    rule_group: web_item_time
+    checks:
+      - include: web_core_required
+      - id: web_item_time_002
+        check: required_when
+        when: {field: wlast, in: [1, 2]}
+        fields: [wendtime]
+      - id: web_item_time_003
+        check: required_setting_field_when
+        when: {field: wlast, in: [1, 2]}
+        setting: first_question_field
+      - id: web_item_time_004
+        check: empty_setting_fields_when
+        when: {field: wlast, equals_number: 3}
+        setting: question_fields
+
+  - survey_type: face
+    filename_contains: 無反應選項次數
+    rule_group: face_nonresponse
+    checks:
+      - id: face_nonresponse_001
+        check: required_fields
+        fields_from: face_core
+        except: [no, ptransfer]
+      - id: face_nonresponse_002
+        check: sum_equals
+        total_field: total
+        source_setting: nonresponse_fields
+        source_values_type: numeric
+      - include: face_common_status
+
+  - survey_type: web
+    filename_contains: 無反應選項次數
+    rule_group: web_nonresponse
+    checks:
+      - include: web_core_required
+      - id: web_nonresponse_002
+        check: required_fields
+        fields: [wtotal]
+      - id: web_nonresponse_003
+        check: sum_equals
+        total_field: wtotal
+        source_setting: nonresponse_fields
+        source_values_type: numeric
+        skip_if_no_source_fields: true
+
+  - survey_type: face
+    filename_contains_any: [問卷填答次數, 問卷登入次數]
+    rule_group: face_login_count
+    checks:
+      - id: face_login_count_001
+        check: required_fields
+        fields_from: face_core
+        except: [no, ptransfer]
+      - id: face_login_count_002
+        check: required_fields
+        fields: [que_freq]
+      - include: face_common_status
+
+  - survey_type: web
+    filename_contains_any: [問卷填答次數, 問卷登入次數]
+    rule_group: web_login_count
+    checks:
+      - include: web_core_required
+      - id: web_login_count_002
+        check: required_fields
+        fields: [wque_freq]
+
+  - survey_type: face
+    filename_contains: 訪次紀錄更改
+    rule_group: face_visit_change
+    checks:
+      - id: face_visit_change_001
+        check: required_fields
+        fields: [vdate1, vt1, vr1, vc_time1]
+      - include: face_common_status
+
+  - survey_type: face
+    filename_contains: 訪次紀錄時間差
+    rule_group: face_visit_lag
+    checks:
+      - id: face_visit_lag_001
+        check: required_fields
+        fields: [vc_time1, vtime1, vno1, vex1, lag_attempt]
+      - id: face_visit_lag_002
+        check: greater_than
+        field: attempt
+        value: 0
+      - include: face_common_status
+
+  - survey_type: face
+    filename_contains: 訪次紀錄數量
+    rule_group: face_visit_count
+    checks:
+      - id: face_visit_count_001
+        check: required_fields
+        fields: [no, self_attempt, sample]
+
+  - survey_type: face
+    filename_contains: 資料更新次數
+    rule_group: face_sync_count
+    checks:
+      - id: face_sync_count_001
+        check: required_fields
+        fields: [no, sync_total]
+
+  - survey_type: face
+    filename_contains: 轉出代碼樣本
+    rule_group: face_transfer_sample
+    checks:
+      - id: face_transfer_sample_001
+        check: skip_file_when_setting_missing
+        setting: has_transfer_codes
+        skip_when_value: false
+        message: 不具轉出代碼無須留存
+      - id: face_transfer_sample_002
+        check: required_fields
+        fields: [tran1, tran2, tran_total, transferred]
+      - include: face_common_status
+
+  - survey_type: face
+    filename_contains: 清空問卷換人重問
+    rule_group: face_reask
+    checks:
+      - id: face_reask_001
+        check: required_fields
+        fields: [qc]
+      - include: face_common_status
+
+  - survey_type: face
+    filename_contains: 結果率
+    rule_group: face_rate
+    checks:
+      - id: face_rate_001
+        check: required_all_fields
+      - id: face_rate_002
+        check: equals_completed_count
+        field: I
+        source_setting: completed_count

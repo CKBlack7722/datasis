@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+
+output/
+Datasis/
+網調/
+面訪/
+sample_error_cases_web_100/
+**/datasis_processed/
+
+*.csv
+*.xlsx
+*.xls
+Datasis留存項目紀錄表.docx
