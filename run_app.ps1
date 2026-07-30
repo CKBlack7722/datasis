@@ -26,6 +26,6 @@ if ($PythonCommand) {
     exit $LASTEXITCODE
 }
 
-Write-Host "找不到 Python。請先安裝 Python 3.10 以上，或在本資料夾建立 .venv。" -ForegroundColor Yellow
-Write-Host "建議指令：py -3 -m venv .venv; .\.venv\Scripts\python.exe -m pip install -r requirements.txt" -ForegroundColor Yellow
-Read-Host "按 Enter 結束"
+Write-Host "Python was not found. Install Python 3.12 or create .venv in this folder." -ForegroundColor Yellow
+Write-Host "Suggested command: py -3.12 -m venv .venv; .\.venv\Scripts\python.exe -m pip install -r requirements.txt" -ForegroundColor Yellow
+Read-Host "Press Enter to close"

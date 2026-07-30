@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-from datetime import datetime
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from math import isfinite
 from pathlib import Path
-from typing import Iterable
 from uuid import uuid4
 
 import pandas as pd
-
 
 CSV_ENCODING = "utf-8-sig"
 
@@ -71,8 +71,8 @@ FACE_DURATION_EXTRA = ["endtime", "que_long", "break_que", "break_num"]
 FACE_ALL_EXTRA = ["que_freq", "attempt"]
 
 RULE_DESCRIPTIONS = {
-    "basic_sample_count_input": "使用者必須輸入「全部樣本數(已刪除測試樣本)」，且必須為非負整數",
-    "basic_row_count": "樣本級檔案在同一檔名關鍵字合併後，資料筆數必須與「全部樣本數(已刪除測試樣本)」相符",
+    "basic_sample_count_input": "若有輸入「全部(合併)樣本數」，必須為非負整數",
+    "basic_row_count": "每個最終檢查檔案的資料筆數必須與使用者輸入的「全部(合併)樣本數」相符",
     "basic_id_consistency": "樣本級檔案合併後的 id 不可重複，且必須與「全部樣本」的 id 完全一致",
     "basic_utf8_bom": "檔案格式均為 UTF-8 帶簽名",
     "basic_csv_read": "CSV 檔案必須可正常讀取",
@@ -160,6 +160,14 @@ class FileCheckResult:
     warnings: list[str]
 
 
+@dataclass
+class AutoCheckPlan:
+    source_files: list[Path]
+    existing_merged_files: list[Path]
+    single_source_files: list[Path]
+    merge_groups: dict[str, list[Path]]
+
+
 def is_missing(value: object) -> bool:
     if value is None:
         return True
@@ -220,11 +228,7 @@ def discover_csv_files(folder: str | Path, recursive: bool = True, file_scope: s
             continue
         name = path.name
         lower_name = name.lower()
-        if (
-            ("合併_" in name and not name.endswith("_更新.csv"))
-            or lower_name.startswith("datasis_errors")
-            or lower_name.startswith("sample_errors")
-        ):
+        if lower_name.startswith(("datasis_errors", "sample_errors")):
             continue
         is_merged = is_existing_merged_file(path)
         if file_scope == "exclude_existing_merged" and is_merged:
@@ -233,6 +237,40 @@ def discover_csv_files(folder: str | Path, recursive: bool = True, file_scope: s
             continue
         files.append(path)
     return files
+
+
+def build_auto_check_plan(folder: str | Path, file_scope: str = "all") -> AutoCheckPlan:
+    files = discover_csv_files(folder, file_scope="all")
+    existing_merged_files = [path for path in files if is_existing_merged_file(path)]
+    source_files = [path for path in files if not is_existing_merged_file(path)]
+
+    if file_scope == "only_existing_merged":
+        source_files = []
+    elif file_scope == "exclude_existing_merged":
+        existing_merged_files = []
+
+    grouped_sources: dict[str, list[Path]] = {}
+    single_source_files: list[Path] = []
+    for path in source_files:
+        keyword = find_keyword(path.name)
+        if not keyword:
+            single_source_files.append(path)
+            continue
+        grouped_sources.setdefault(keyword, []).append(path)
+
+    merge_groups: dict[str, list[Path]] = {}
+    for keyword, group in grouped_sources.items():
+        if len(group) >= 2:
+            merge_groups[keyword] = group
+        else:
+            single_source_files.extend(group)
+
+    return AutoCheckPlan(
+        source_files=source_files,
+        existing_merged_files=existing_merged_files,
+        single_source_files=sorted(single_source_files),
+        merge_groups={keyword: sorted(group) for keyword, group in sorted(merge_groups.items())},
+    )
 
 
 def basic_error(
@@ -268,8 +306,7 @@ def is_datetime_field(field: str) -> bool:
         return False
     return (
         name in {"endtime", "wendtime", "tendtime"}
-        or name.endswith("endtime")
-        or name.endswith("_time")
+        or name.endswith(("endtime", "_time"))
         or re.fullmatch(r".*_time\d+[a-z]?", name) is not None
         or re.fullmatch(r"vc_?time\d*[a-z]?", name) is not None
         or re.fullmatch(r"vctime\d*[a-z]?", name) is not None
@@ -283,43 +320,43 @@ def validate_datetime_value(value: object) -> bool:
     if not re.fullmatch(r"\d{14}", text):
         return False
     try:
-        datetime.strptime(text, "%Y%m%d%H%M%S")
+        datetime.strptime(text, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
     except ValueError:
         return False
     return True
 
 
-def run_basic_checks(folder: str | Path, options: CheckOptions) -> tuple[list[dict], list[str]]:
+def run_basic_checks(
+    folder: str | Path,
+    options: CheckOptions,
+    files: list[Path] | None = None,
+) -> tuple[list[dict], list[str]]:
     folder_path = Path(folder)
-    files = discover_csv_files(folder_path, file_scope=options.file_scope)
+    files = list(files) if files is not None else discover_csv_files(folder_path, file_scope=options.file_scope)
     errors: list[dict] = []
     warnings: list[str] = []
 
-    sample_count = normalize_number(options.sample_count)
-    if sample_count is None:
+    sample_count_text = options.sample_count.strip()
+    sample_count = normalize_number(sample_count_text) if sample_count_text else None
+    sample_count_is_valid = (
+        sample_count is not None
+        and isfinite(sample_count)
+        and sample_count >= 0
+        and sample_count.is_integer()
+    )
+    if sample_count_text and not sample_count_is_valid:
         errors.append(
             basic_error(
                 "",
                 "",
                 "basic_sample_count_input",
-                "全部樣本數(已刪除測試樣本)",
+                "全部(合併)樣本數",
                 options.sample_count,
-                "請輸入全部樣本數(已刪除測試樣本)，基本檢查通過後才會執行後續檢查",
-            )
-        )
-    elif int(sample_count) != sample_count or sample_count < 0:
-        errors.append(
-            basic_error(
-                "",
-                "",
-                "basic_sample_count_input",
-                "全部樣本數(已刪除測試樣本)",
-                options.sample_count,
-                "全部樣本數必須為非負整數",
+                "全部(合併)樣本數必須為非負整數；不需要比對時可留空",
             )
         )
 
-    row_count_by_keyword: dict[str, int] = {}
+    row_counts_by_file: list[tuple[Path, str, int]] = []
     ids_by_keyword: dict[str, list[str]] = {}
     missing_id_count_by_keyword: dict[str, int] = {}
     for file_path in files:
@@ -337,7 +374,8 @@ def run_basic_checks(folder: str | Path, options: CheckOptions) -> tuple[list[di
             )
         try:
             df = read_csv(file_path)
-        except Exception as exc:
+        # Any CSV decoding or parser failure should be reported for this file.
+        except Exception as exc:  # noqa: BLE001
             errors.append(
                 basic_error(
                     file_path.name,
@@ -350,8 +388,9 @@ def run_basic_checks(folder: str | Path, options: CheckOptions) -> tuple[list[di
             )
             continue
 
+        row_counts_by_file.append((file_path, keyword, len(df)))
+
         if keyword and keyword in SAMPLE_LEVEL_KEYWORDS:
-            row_count_by_keyword[keyword] = row_count_by_keyword.get(keyword, 0) + len(df)
             if "id" not in df.columns:
                 errors.append(
                     basic_error(
@@ -409,74 +448,65 @@ def run_basic_checks(folder: str | Path, options: CheckOptions) -> tuple[list[di
                     )
                 )
 
-    if sample_count is not None and int(sample_count) == sample_count:
+    if sample_count_text and sample_count_is_valid:
         expected = int(sample_count)
-        for keyword, row_count in sorted(row_count_by_keyword.items()):
+        for file_path, keyword, row_count in row_counts_by_file:
             if row_count != expected:
                 errors.append(
                     basic_error(
-                        "",
+                        file_path.name,
                         keyword,
                         "basic_row_count",
                         "row_count",
                         row_count,
-                        f"{keyword} 合併後資料筆數為 {row_count}，與全部樣本數 {expected} 不符",
+                        f"最終檢查檔案共有 {row_count} 筆，與設定值 {expected} 不符",
                     )
                 )
 
     baseline_ids = ids_by_keyword.get("全部樣本")
-    if baseline_ids is None:
+    baseline_set = set(baseline_ids) if baseline_ids is not None else None
+    if ids_by_keyword and baseline_set is None:
+        warnings.append("沒有「全部樣本」檔案，已略過跨檔 id 一致性比較")
+
+    for keyword, ids in sorted(ids_by_keyword.items()):
+        seen_ids: set[str] = set()
+        duplicate_ids: list[str] = []
+        for id_value in ids:
+            if id_value in seen_ids:
+                duplicate_ids.append(id_value)
+            else:
+                seen_ids.add(id_value)
+
+        missing_ids = sorted(baseline_set - seen_ids) if baseline_set is not None else []
+        extra_ids = sorted(seen_ids - baseline_set) if baseline_set is not None else []
+        missing_id_count = missing_id_count_by_keyword.get(keyword, 0)
+        if not (duplicate_ids or missing_ids or extra_ids or missing_id_count):
+            continue
+
+        details: list[str] = []
+        first_problem_id = ""
+        if missing_id_count:
+            details.append(f"空白 id {missing_id_count} 筆")
+        if duplicate_ids:
+            details.append(f"重複 id {len(duplicate_ids)} 筆，第一筆：{duplicate_ids[0]}")
+            first_problem_id = duplicate_ids[0]
+        if missing_ids:
+            details.append(f"少於全部樣本 {len(missing_ids)} 筆，第一筆：{missing_ids[0]}")
+            first_problem_id = first_problem_id or missing_ids[0]
+        if extra_ids:
+            details.append(f"多於全部樣本 {len(extra_ids)} 筆，第一筆：{extra_ids[0]}")
+            first_problem_id = first_problem_id or extra_ids[0]
         errors.append(
             basic_error(
                 "",
-                "全部樣本",
+                keyword,
                 "basic_id_consistency",
                 "id",
-                "",
-                "找不到可用的「全部樣本」id，無法執行跨檔 id 一致性檢查",
+                first_problem_id,
+                "；".join(details),
+                id_value=first_problem_id,
             )
         )
-    else:
-        baseline_set = set(baseline_ids)
-        for keyword, ids in sorted(ids_by_keyword.items()):
-            seen_ids: set[str] = set()
-            duplicate_ids: list[str] = []
-            for id_value in ids:
-                if id_value in seen_ids:
-                    duplicate_ids.append(id_value)
-                else:
-                    seen_ids.add(id_value)
-
-            missing_ids = sorted(baseline_set - seen_ids)
-            extra_ids = sorted(seen_ids - baseline_set)
-            missing_id_count = missing_id_count_by_keyword.get(keyword, 0)
-            if not (duplicate_ids or missing_ids or extra_ids or missing_id_count):
-                continue
-
-            details: list[str] = []
-            first_problem_id = ""
-            if missing_id_count:
-                details.append(f"空白 id {missing_id_count} 筆")
-            if duplicate_ids:
-                details.append(f"重複 id {len(duplicate_ids)} 筆，第一筆：{duplicate_ids[0]}")
-                first_problem_id = duplicate_ids[0]
-            if missing_ids:
-                details.append(f"少於全部樣本 {len(missing_ids)} 筆，第一筆：{missing_ids[0]}")
-                first_problem_id = first_problem_id or missing_ids[0]
-            if extra_ids:
-                details.append(f"多於全部樣本 {len(extra_ids)} 筆，第一筆：{extra_ids[0]}")
-                first_problem_id = first_problem_id or extra_ids[0]
-            errors.append(
-                basic_error(
-                    "",
-                    keyword,
-                    "basic_id_consistency",
-                    "id",
-                    first_problem_id,
-                    "；".join(details),
-                    id_value=first_problem_id,
-                )
-            )
 
     if errors:
         warnings.append("基本檔案格式及樣本編號檢查未通過，已暫停後續檢查")
@@ -926,8 +956,12 @@ def check_file(file_path: Path, options: CheckOptions) -> FileCheckResult:
     return FileCheckResult(file_path, keyword, len(df), list(df.columns), errors, warnings)
 
 
-def check_folder(folder: str | Path, options: CheckOptions) -> tuple[list[FileCheckResult], pd.DataFrame, list[str]]:
-    basic_errors, basic_warnings = run_basic_checks(folder, options)
+def check_files(
+    files: list[Path],
+    options: CheckOptions,
+    folder: str | Path = ".",
+) -> tuple[list[FileCheckResult], pd.DataFrame, list[str]]:
+    basic_errors, basic_warnings = run_basic_checks(folder, options, files=files)
     if basic_errors:
         for error in basic_errors:
             error["survey_type"] = options.survey_type
@@ -940,7 +974,7 @@ def check_folder(folder: str | Path, options: CheckOptions) -> tuple[list[FileCh
     results: list[FileCheckResult] = []
     all_errors: list[dict] = []
     warnings: list[str] = basic_warnings[:]
-    for file_path in discover_csv_files(folder, file_scope=options.file_scope):
+    for file_path in files:
         result = check_file(file_path, options)
         results.append(result)
         all_errors.extend(result.errors)
@@ -951,6 +985,11 @@ def check_folder(folder: str | Path, options: CheckOptions) -> tuple[list[FileCh
     )
     warnings.extend(schema_warnings(results))
     return results, errors_df, warnings
+
+
+def check_folder(folder: str | Path, options: CheckOptions) -> tuple[list[FileCheckResult], pd.DataFrame, list[str]]:
+    files = discover_csv_files(folder, file_scope=options.file_scope)
+    return check_files(files, options, folder=folder)
 
 
 def schema_warnings(results: list[FileCheckResult]) -> list[str]:
@@ -1001,6 +1040,111 @@ def merge_group(results: list[FileCheckResult], keyword: str, include_source_col
 
 def write_csv(df: pd.DataFrame, path: str | Path) -> None:
     df.to_csv(path, index=False, encoding=CSV_ENCODING)
+
+
+def merge_auto_groups(
+    folder: str | Path,
+    merge_groups: dict[str, list[Path]],
+    include_source_columns: bool = False,
+) -> tuple[Path | None, list[Path]]:
+    if not merge_groups:
+        return None, []
+
+    source_folder = Path(folder)
+    merge_dir = (
+        source_folder
+        / "datasis_processed"
+        / f"merged_run_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6]}"
+    )
+    merge_dir.mkdir(parents=True, exist_ok=True)
+    merged_files: list[Path] = []
+    for keyword, paths in merge_groups.items():
+        results = []
+        for path in paths:
+            df = read_csv(path)
+            results.append(FileCheckResult(path, keyword, len(df), list(df.columns), [], []))
+        merged = merge_group(results, keyword, include_source_columns=include_source_columns)
+        if merged.empty:
+            continue
+        output_path = merge_dir / f"合併_{keyword}_更新.csv"
+        write_csv(merged, output_path)
+        merged_files.append(output_path)
+    return merge_dir, merged_files
+
+
+def check_auto_folder(
+    folder: str | Path,
+    options: CheckOptions,
+) -> tuple[list[FileCheckResult], pd.DataFrame, list[str], Path | None]:
+    folder_path = Path(folder)
+    plan = build_auto_check_plan(folder_path, file_scope=options.file_scope)
+    results: list[FileCheckResult] = []
+    error_frames: list[pd.DataFrame] = []
+    warnings: list[str] = []
+    generated_dir: Path | None = None
+
+    if plan.source_files:
+        preflight_options = replace(options, sample_count="", file_scope="exclude_existing_merged")
+        preflight_errors, preflight_warnings = run_basic_checks(
+            folder_path,
+            preflight_options,
+            files=plan.source_files,
+        )
+        if preflight_errors:
+            for error in preflight_errors:
+                error["survey_type"] = options.survey_type
+            error_frames.append(
+                pd.DataFrame(
+                    preflight_errors,
+                    columns=[
+                        "file_name",
+                        "survey_type",
+                        "file_keyword",
+                        "rule_id",
+                        "rule_name",
+                        "id",
+                        "row_number",
+                        "field",
+                        "value",
+                        "message",
+                    ],
+                )
+            )
+            warnings.extend(preflight_warnings)
+        else:
+            generated_dir, generated_files = merge_auto_groups(folder_path, plan.merge_groups)
+            primary_targets = plan.single_source_files + generated_files
+            batch_results, batch_errors, batch_warnings = check_files(primary_targets, options, folder=folder_path)
+            results.extend(batch_results)
+            if not batch_errors.empty:
+                error_frames.append(batch_errors)
+            warnings.extend(batch_warnings)
+
+    for existing_merged_file in plan.existing_merged_files:
+        batch_results, batch_errors, batch_warnings = check_files(
+            [existing_merged_file],
+            options,
+            folder=folder_path,
+        )
+        results.extend(batch_results)
+        if not batch_errors.empty:
+            error_frames.append(batch_errors)
+        warnings.extend(batch_warnings)
+
+    columns = [
+        "file_name",
+        "survey_type",
+        "file_keyword",
+        "rule_id",
+        "rule_name",
+        "id",
+        "row_number",
+        "field",
+        "value",
+        "message",
+    ]
+    errors_df = pd.concat(error_frames, ignore_index=True) if error_frames else pd.DataFrame(columns=columns)
+    return results, errors_df, warnings, generated_dir
 
 
 def parse_delete_ids(text: str) -> list[str]:
@@ -1096,7 +1240,7 @@ def prepare_processed_folder(
     if not delete_ids and not id_replacements:
         return source_folder, errors, warnings
 
-    run_dir = source_folder / "datasis_processed" / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6]}"
+    run_dir = source_folder / "datasis_processed" / f"run_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6]}"
     run_dir.mkdir(parents=True, exist_ok=True)
 
     source_scope = "exclude_existing_merged" if merge_before_check else file_scope

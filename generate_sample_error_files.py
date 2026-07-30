@@ -6,7 +6,6 @@ import pandas as pd
 
 from datasis_checker import CSV_ENCODING
 
-
 OUTPUT_DIR = Path("sample_error_cases_web_100")
 
 

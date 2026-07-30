@@ -1,44 +1,76 @@
 from __future__ import annotations
 
 import argparse
+import json
+import logging
+import sys
 from pathlib import Path
+from typing import Sequence
 
-from datasis_checker import CheckOptions, check_folder, merge_group, write_csv
+from datasis_checker import CheckOptions, check_auto_folder, write_csv
+from datasis_runtime import APP_VERSION, CLI_SCHEMA_VERSION, configure_logging, user_data_dir
+
+EXIT_OK = 0
+EXIT_CHECK_ERRORS = 1
+EXIT_EXECUTION_ERROR = 2
+LOGGER = logging.getLogger(__name__)
 
 
-PROJECT_DIR = Path(__file__).resolve().parent
-
-
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run Datasis CSV checks against a specified folder.",
-        epilog='Example: python run_checks.py ".\\網調\\法律正式" web 5712',
+        epilog='Example: datasis-cli.exe "D:\\survey-data" web 5712 --json',
     )
-    parser.add_argument("folder", help="要檢查的資料夾路徑")
-    parser.add_argument("survey_type", choices=["web", "face"], help="檢查類型：web=網調，face=面訪")
-    parser.add_argument("sample_count", help="全部樣本數(已刪除測試樣本)")
+    parser.add_argument("folder", help="Folder containing the CSV files to check.")
+    parser.add_argument("survey_type", choices=["web", "face"], help="Check type: web or face.")
+    parser.add_argument("sample_count", nargs="?", default="", help="Optional expected row count for each final file.")
     parser.add_argument(
         "--file-scope",
-        choices=["all", "exclude_existing_merged", "only_existing_merged"],
-        default="exclude_existing_merged",
-        help="檔案範圍，預設排除既有合併檔",
+        choices=["all", "only_existing_merged"],
+        default="all",
+        help="File scope: all or only_existing_merged.",
     )
-    parser.add_argument("--completed-count", default="", help="面訪完成案數，可輸入單一數字或 F202501a=979,F202501b=1210")
-    parser.add_argument("--transfer-codes", default="", help="面訪轉出代碼，多個代碼用逗號分隔")
-    parser.add_argument("--has-transfer-codes", action="store_true", help="面訪資料是否有轉出代碼")
-    return parser.parse_args()
+    parser.add_argument("--completed-count", default="", help="Face-survey completed count or per-case mapping.")
+    parser.add_argument("--transfer-codes", default="", help="Comma-separated face-survey transfer codes.")
+    parser.add_argument("--has-transfer-codes", action="store_true", help="Enable face-survey transfer codes.")
+    parser.add_argument("--output-dir", help="Output directory. Defaults to the user's local Datasis data folder.")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit one machine-readable JSON object.")
+    parser.add_argument("--version", action="version", version=f"Datasis {APP_VERSION}")
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
-    folder = Path(args.folder).expanduser()
-    if not folder.is_absolute():
-        folder = (Path.cwd() / folder).resolve()
-    if not folder.exists() or not folder.is_dir():
-        raise SystemExit(f"找不到資料夾：{folder}")
+def _resolve_path(value: str, *, base: Path | None = None) -> Path:
+    path = Path(value).expanduser()
+    if path.is_absolute():
+        return path.resolve()
+    return ((base or Path.cwd()) / path).resolve()
 
-    output_dir = PROJECT_DIR / "output"
-    output_dir.mkdir(exist_ok=True)
+
+def _emit(payload: dict, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return
+
+    print(f"folder={payload['folder']}")
+    print(f"checked_files={payload['checked_files']}")
+    print(f"checked_rows={payload['checked_rows']}")
+    print(f"errors={payload['error_count']}")
+    if payload["warnings"]:
+        print("warnings:")
+        for warning in payload["warnings"]:
+            print(f"- {warning}")
+    print(f"error_csv={payload['error_csv']}")
+    if payload["generated_merged_folder"]:
+        print(f"generated_merged_folder={payload['generated_merged_folder']}")
+
+
+def run(args: argparse.Namespace) -> tuple[int, dict]:
+    folder = _resolve_path(args.folder)
+    if not folder.is_dir():
+        raise ValueError(f"資料夾不存在或不是資料夾：{folder}")
+
+    output_dir = _resolve_path(args.output_dir) if args.output_dir else user_data_dir() / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     transfer_codes = tuple(code.strip() for code in args.transfer_codes.split(",") if code.strip())
     options = CheckOptions(
@@ -49,27 +81,48 @@ def main() -> int:
         completed_count=args.completed_count,
         file_scope=args.file_scope,
     )
-    results, errors_df, warnings = check_folder(folder, options)
-
-    print(f"folder={folder}")
-    print(f"checked_files={len(results)}")
-    print(f"checked_rows={sum(result.row_count for result in results)}")
-    print(f"errors={len(errors_df)}")
-
-    if warnings:
-        print("warnings:")
-        for warning in warnings:
-            print(f"- {warning}")
+    results, errors_df, warnings, generated_dir = check_auto_folder(folder, options)
 
     error_path = output_dir / f"datasis_errors_{args.survey_type}.csv"
     write_csv(errors_df, error_path)
-    print(f"error_csv={error_path}")
+    payload = {
+        "schema_version": CLI_SCHEMA_VERSION,
+        "app_version": APP_VERSION,
+        "status": "errors" if not errors_df.empty else "passed",
+        "folder": str(folder),
+        "survey_type": args.survey_type,
+        "checked_files": len(results),
+        "checked_rows": sum(result.row_count for result in results),
+        "error_count": len(errors_df),
+        "warning_count": len(warnings),
+        "warnings": warnings,
+        "error_csv": str(error_path.resolve()),
+        "generated_merged_folder": str(generated_dir.resolve()) if generated_dir else None,
+    }
+    return (EXIT_CHECK_ERRORS if not errors_df.empty else EXIT_OK), payload
 
-    for keyword in sorted({result.keyword for result in results if result.keyword}):
-        merged = merge_group(results, keyword, include_source_columns=False)
-        if not merged.empty:
-            write_csv(merged, output_dir / f"合併_{keyword}.csv")
-    return 0
+
+def main(argv: Sequence[str] | None = None) -> int:
+    configure_logging()
+    args = parse_args(argv)
+    try:
+        exit_code, payload = run(args)
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.exception("CLI execution failed")
+        payload = {
+            "schema_version": CLI_SCHEMA_VERSION,
+            "app_version": APP_VERSION,
+            "status": "execution_error",
+            "error": str(exc),
+        }
+        if args.as_json:
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        else:
+            print(f"execution_error={exc}", file=sys.stderr)
+        return EXIT_EXECUTION_ERROR
+
+    _emit(payload, as_json=args.as_json)
+    return exit_code
 
 
 if __name__ == "__main__":

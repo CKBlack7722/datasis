@@ -1,8 +1,14 @@
 .venv/
+.venv-build/
 __pycache__/
 *.pyc
+.ruff_cache/
+.ai-review/
 
 output/
+build/
+dist/
+release/
 Datasis/
 網調/
 面訪/
